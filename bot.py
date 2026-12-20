@@ -14,15 +14,24 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
+from io import BytesIO
 
 import httpx
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    Document,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from PIL import Image as PILImage
+from PIL import ImageOps
 
-from questions import Verdict, build_questions, decide, label
+from questions import IMAGE_QUESTIONS, Verdict, build_questions, decide, label
 
 env = os.environ
 BOT_TOKEN = env.get("BOT_TOKEN", "")
@@ -49,6 +58,8 @@ DRY_RUN_PROMPT = "\nНичего не сделано, выберите дейс�
 
 IMAGE_PLACEHOLDER ="__ATTACHED_IMAGE__"  # replaced per model: Clef shows images before the state, Jev by reference
 CLEF_MIMES = ("image/jpeg", "image/png", "image/webp")
+CLEF_MAX_BYTES = 4 << 20
+CLEF_MAX_PIXELS = 16_000_000
 JEV_FORMATS = {"image/jpeg": "jpg", "image/png": "png"}
 
 
@@ -62,6 +73,19 @@ class Image:
     def fits_jev(self) -> bool:
         # Jev needs PNG/JPEG with each side within 280..1568 px.
         return self.mime in JEV_FORMATS and 280 <= min(self.width, self.height) and max(self.width, self.height) <= 1568
+
+    def as_jev_png(self) -> "Image":
+        """Keep the aspect ratio and pad narrow or small previews for Jev."""
+        with PILImage.open(BytesIO(self.data), formats=("WEBP", "JPEG", "PNG")) as src:
+            if src.width * src.height > CLEF_MAX_PIXELS:
+                raise ValueError(f"image too large: {src.size}")
+            src.thumbnail((1568, 1568))
+            size = max(280, src.width), max(280, src.height)
+            img = ImageOps.pad(src.convert("RGBA"), size)
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+            return Image(buf.getvalue(), "image/png", *size)
+
 
 log = logging.getLogger("antispam")
 router = Router()
@@ -212,6 +236,13 @@ async def classify(state: str, image: Image | None = None, has_text: bool = True
                 log.warning("clef-flash failed, falling back to jev: %s %s", e, e.response.text[:300])
         except Exception as e:  # timeouts, malformed answers: still fall back
             log.warning("clef-flash failed, falling back to jev: %s", e)
+    if image and not image.fits_jev():
+        try:
+            image = await asyncio.to_thread(image.as_jev_png)
+        except (OSError, ValueError, SyntaxError, PILImage.DecompressionBombError) as e:
+            log.warning("cannot prepare %s image for jev: %s", image.mime, e)
+            if not has_text:  # Never judge a captionless picture by the author's profile alone.
+                return None
     try:
         return await ask_jev(state, image, has_text, has_reply), "jev"
     except Exception as e:
@@ -270,26 +301,46 @@ async def fetch_profile(bot: Bot, user_id: int) -> dict:
 
 
 async def fetch_image(bot: Bot, msg: Message) -> Image | None:
-    """The picture to classify: a photo, an image sent as a file, or the
-    preview frame of a video or GIF."""
+    """Download a still image, using a thumbnail for moving media."""
     try:
-        if msg.photo:
+        if msg.sticker:
+            item = msg.sticker.thumbnail if msg.sticker.is_animated or msg.sticker.is_video else msg.sticker
+        elif msg.photo:
             # Telegram lists sizes smallest first; take the largest one Jev also accepts.
             fitting = [p for p in msg.photo if max(p.width, p.height) <= 1568]
             item = (fitting or msg.photo[:1])[-1]
-            mime, width, height = "image/jpeg", item.width, item.height
-        elif msg.document and msg.document.mime_type in CLEF_MIMES and (msg.document.file_size or 0) <= 4 << 20:
-            item, mime, width, height = msg.document, msg.document.mime_type, 0, 0
+        elif msg.document and msg.document.mime_type in CLEF_MIMES:
+            item = msg.document
         else:
             media = msg.video or msg.animation
             item = media.thumbnail if media else None
-            if item is None:
-                return None
-            mime, width, height = "image/jpeg", item.width, item.height
+        if item is None:
+            log.warning("no thumbnail for msg %s", msg.message_id)
+            return None
+        if (item.file_size or 0) > CLEF_MAX_BYTES:
+            log.warning("image exceeds Clef limits for msg %s: %s bytes", msg.message_id, item.file_size)
+            return None
         buf = await bot.download(item.file_id)
-        return Image(buf.read(), mime, width, height)
+        data = buf.read()
+        if not data or len(data) > CLEF_MAX_BYTES:
+            log.warning("empty or oversized image for msg %s: %s bytes", msg.message_id, len(data))
+            return None
+        if msg.sticker:
+            # Static stickers are WebP. PhotoSize gives no MIME type for previews.
+            formats = ("WEBP",) if item is msg.sticker else ("WEBP", "JPEG")
+            with PILImage.open(BytesIO(data), formats=formats) as sticker:
+                mime = PILImage.MIME[sticker.format]
+                width, height = sticker.size
+        elif isinstance(item, Document):
+            mime, width, height = item.mime_type, 0, 0
+        else:
+            mime, width, height = "image/jpeg", item.width, item.height
+        if width * height > CLEF_MAX_PIXELS:
+            log.warning("image exceeds Clef limits for msg %s: %sx%s", msg.message_id, width, height)
+            return None
+        return Image(data, mime, width, height)
     except Exception as e:
-        log.warning("cannot download image from msg %s: %s", msg.message_id, e)
+        log.warning("cannot download or read image from msg %s: %s", msg.message_id, e)
         return None
 
 
@@ -355,13 +406,14 @@ async def report(bot: Bot, msg: Message, verdict: Verdict, why: str, source: str
     who = f'<a href="tg://user?id={u.id}">{html.escape(u.full_name)}</a>'
     if u.username:
         who += f" @{html.escape(u.username)}"
+    excerpt = msg.text or msg.caption or ("[стикер]" if msg.sticker else "[без текста]")
     text = (
         f"{'🧪 ТЕСТ: ' if DRY_RUN and verdict.action != 'review' else ''}<b>{verdict.reason}</b>\n"
         f"Чат: {html.escape(msg.chat.title or str(msg.chat.id))}\n"
         f"Автор: {who} (<code>{u.id}</code>)\n"
         f"Признаки: {html.escape(why)} ({source})\n\n"
         + ("🖼 С картинкой\n" if has_image else "")
-        + f"<blockquote>{html.escape((msg.text or msg.caption or '[без текста]')[:800])}</blockquote>"
+        + f"<blockquote>{html.escape(excerpt[:800])}</blockquote>"
         + (DRY_RUN_PROMPT if prompt else "")
     )
     keys = [InlineKeyboardButton(text=t, callback_data=f"{a}:{msg.chat.id}:{u.id}:{msg.message_id}")
@@ -390,24 +442,28 @@ async def moderate(msg: Message, bot: Bot, edited: bool) -> None:
     if trusted:
         return skip("trusted member")
     text = msg.text or msg.caption or ""
-    has_visual = bool(msg.photo or msg.video or msg.animation or
-                      (msg.document and msg.document.mime_type in CLEF_MIMES))
-    if not text and not msg.forward_origin and not has_visual:
-        return skip("nothing to classify (service message, sticker, voice or file)")
-
     image, answers = None, None
     if await in_cas(u.id):
         verdict, source, why = Verdict("ban", "Удалено и забанено (в базе CAS)"), "CAS", "аккаунт в базе CAS"
     else:
+        has_visual = bool(msg.photo or msg.video or msg.animation or msg.sticker or
+                          (msg.document and msg.document.mime_type in CLEF_MIMES))
+        if not text and not msg.forward_origin and not has_visual:
+            return skip("nothing to classify (service message, voice or file)")
         image = await fetch_image(bot, msg) if has_visual else None
+        if has_visual and not image and not text:
+            return skip("image unavailable")
         profile = await fetch_profile(bot, u.id)
         state = build_state(msg, image, profile)
         result = await classify(state, image, has_text=bool(text), has_reply=replied_text(msg) is not None)
         if result is None:
-            log.error("both classifiers failed; message %s in %s left untouched", msg.message_id, msg.chat.id)
+            log.error("classification failed; message %s in %s left untouched", msg.message_id, msg.chat.id)
             return
         answers, source = result
         verdict = decide(answers)
+        if has_visual and verdict.action == "pass" and IMAGE_QUESTIONS.keys() - answers.keys():
+            log.warning("image not evaluated for msg %s, ignoring text-only pass", msg.message_id)
+            return
         why = explain(verdict, answers)
 
     log.info("chat=%s msg=%s user=%s action=%s source=%s edited=%s image=%s answers=%s",
@@ -434,6 +490,8 @@ async def moderate(msg: Message, bot: Bot, edited: bool) -> None:
     elif not edited:
         count_clean(msg.chat.id, u.id)
     dry = DRY_RUN and verdict.action in ("ban", "delete")
+    if msg.sticker:
+        text = text or "[стикер]"
     record(msg.chat.id, u.id, text or ("[картинка]" if image else ""), source, answers,
            verdict.action + (" (dry-run)" if dry else ""))
 
